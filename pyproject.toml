@@ -64,6 +64,9 @@ redis = ["redis>=7.1.0"]
 
 ldap = ["ldap3>=2.9.0"]
 
+# ALB OIDC (AWS ALB + Auth0/Okta)
+alb = ["PyJWT>=2.8.0", "cryptography>=41.0.0"]
+
 # Future Backends (Maintained as requested)
 oauth = ["authlib>=1.2.0", "httpx>=0.24.0"]
 
@@ -76,7 +79,7 @@ dev = [
 ]
 
 # Install everything
-all = ["dagster-authkit[sqlite,postgresql,mysql,mariadb,redis,ldap,oauth]"]
+all = ["dagster-authkit[sqlite,postgresql,mysql,mariadb,redis,ldap,oauth,alb]"]
 
 [project.urls]
 Homepage = "https://github.com/maltzsama/dagster-authkit"
@@ -92,6 +95,7 @@ sql = "dagster_authkit.auth.backends.sql:PeeweeAuthBackend"
 sqlite = "dagster_authkit.auth.backends.sql:PeeweeAuthBackend" # Alias for compatibility
 ldap = "dagster_authkit.auth.backends.ldap:LDAPAuthBackend"
 proxy = "dagster_authkit.auth.backends.proxy:ProxyAuthBackend"
+alb_oidc = "dagster_authkit.auth.backends.alb_oidc:ALBOIDCAuthBackend"
 
 [tool.setuptools.packages.find]
 where = ["."]

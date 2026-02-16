@@ -47,11 +47,11 @@ class DagsterAuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
 
-        self.is_proxy_mode = config.AUTH_BACKEND == "proxy"
+        self.is_proxy_mode = config.AUTH_BACKEND in ("proxy", "alb_oidc")
 
         if self.is_proxy_mode:
-            self.proxy_backend = get_backend("proxy", config.__dict__)
-            logger.info("🔒 Middleware: PROXY MODE enabled (Authelia forward auth)")
+            self.proxy_backend = get_backend(config.AUTH_BACKEND, config.__dict__)
+            logger.info(f"🔒 Middleware: PROXY MODE enabled (backend={config.AUTH_BACKEND})")
         else:
             self.proxy_backend = None
             logger.info(f"🔒 Middleware: SESSION MODE (backend={config.AUTH_BACKEND})")

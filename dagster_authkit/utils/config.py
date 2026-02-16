@@ -87,6 +87,16 @@ class AuthConfig:
             "DAGSTER_AUTH_PROXY_LOGOUT_URL", "https://auth.company.com/logout"
         )
 
+        # ALB OIDC Settings (AWS ALB + Auth0/Okta)
+        self.DAGSTER_AUTH_ALB_REGION = os.getenv("DAGSTER_AUTH_ALB_REGION", "us-east-1")
+        self.DAGSTER_AUTH_ALB_GROUPS_CLAIM = os.getenv(
+            "DAGSTER_AUTH_ALB_GROUPS_CLAIM", "custom:groups"
+        )
+        self.DAGSTER_AUTH_ALB_ROLE_MAP = os.getenv(
+            "DAGSTER_AUTH_ALB_ROLE_MAP",
+            '{"dagster-admins":"ADMIN","dagster-editors":"EDITOR","dagster-launchers":"LAUNCHER","dagster-viewers":"VIEWER"}',
+        )
+
         # Admin Bootstrap (Used by SQL Backend)
         self.ADMIN_PASSWORD = os.getenv("DAGSTER_AUTH_ADMIN_PASSWORD", "")
 
@@ -107,7 +117,7 @@ class AuthConfig:
 
     def _validate(self):
         """Validate configuration settings with support for the new SQL backend."""
-        valid_backends = ["dummy", "ldap", "oauth", "sqlite", "sql", "proxy"]
+        valid_backends = ["dummy", "ldap", "oauth", "sqlite", "sql", "proxy", "alb_oidc"]
         if self.AUTH_BACKEND not in valid_backends:
             raise ValueError(
                 f"Invalid AUTH_BACKEND: {self.AUTH_BACKEND}. "
