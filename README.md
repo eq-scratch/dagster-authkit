@@ -173,12 +173,14 @@ The login redirect is the proxy's job (in Authelia, `authelia_url`): AuthKit ans
 ```bash
 export DAGSTER_AUTH_BACKEND=alb_oidc
 export DAGSTER_AUTH_ALB_EXPECTED_SIGNER=arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/my-alb/0123456789abcdef
+export DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID=your-oidc-client-id
 export DAGSTER_AUTH_ALB_GROUPS_CLAIM=groups
 export DAGSTER_AUTH_ALB_ROLE_MAP='{"platform-admins":"ADMIN","engineering":"LAUNCHER"}'
 dagster-authkit -f your_pipeline.py -h 0.0.0.0 -p 3000
 ```
 
 * **The signer is required.** AWS serves the public keys of every load balancer in a region from one endpoint, so a valid signature only proves that some load balancer issued the token. The server does not start without the ARN of yours, and refuses tokens whose `signer` is any other.
+* **The OIDC client ID is required.** Multiple apps can share a load balancer. AuthKit checks the signed `client` and `exp` [header fields](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html#user-claims-encoding). If the user info payload also includes an expiry, both must be valid.
 * **No trusted IP list.** The signed token is the proof, so `DAGSTER_AUTH_PROXY_TRUSTED_IPS` is not used. A request that reaches the server without a valid token gets `401`, also over `kubectl port-forward`.
 * **A user in no mapped group is refused** with `403`. Nobody gets a role by default.
 * **The groups claim comes from the identity provider's user info endpoint**, which is what the load balancer puts in the token. Request the scope that carries it in the listener rule (for Okta, `groups`).
@@ -388,6 +390,7 @@ The token goes through the same RBAC as any user, so a `VIEWER` token can run qu
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DAGSTER_AUTH_ALB_EXPECTED_SIGNER` | – | **Required.** ARN of the load balancer that authenticates users. Tokens from any other load balancer are refused. |
+| `DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID` | – | **Required.** OIDC client ID configured on this application’s listener rule. |
 | `DAGSTER_AUTH_ALB_REGION` | region of the signer ARN | Region of the public key endpoint. |
 | `DAGSTER_AUTH_ALB_GROUPS_CLAIM` | `custom:groups` | Claim that holds the user's groups: a list, a JSON array in a string, or a comma-separated string. |
 | `DAGSTER_AUTH_ALB_ROLE_MAP` | `dagster-admins`, `dagster-editors`, `dagster-launchers`, `dagster-viewers` | JSON object of group name to role, such as `{"engineering":"LAUNCHER"}`. Group names are matched without regard to case; the strongest matching role wins. An invalid value stops the server from starting. |

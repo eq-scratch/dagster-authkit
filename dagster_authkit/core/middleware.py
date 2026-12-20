@@ -597,14 +597,20 @@ class DagsterAuthMiddleware:
 
         async def _send(message):
             if message["type"] == "http.response.start":
-                headers = dict(
-                    (k.decode("latin-1"), v.decode("latin-1"))
-                    for k, v in message.get("headers", [])
-                )
-                headers.update(SecurityHardening.get_security_headers())
-                message["headers"] = [
-                    (k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()
+                # Keep repeated response fields, including one Set-Cookie per
+                # ALB session shard. Replace only the headers we manage.
+                security = SecurityHardening.get_security_headers()
+                managed = {key.lower().encode("latin-1") for key in security}
+                headers = [
+                    (key, value)
+                    for key, value in message.get("headers", [])
+                    if key.lower() not in managed
                 ]
+                headers.extend(
+                    (key.encode("latin-1"), value.encode("latin-1"))
+                    for key, value in security.items()
+                )
+                message["headers"] = headers
             await send(message)
 
         return _send

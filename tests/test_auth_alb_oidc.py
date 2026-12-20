@@ -31,6 +31,11 @@ SIGNER = (
 OTHER_SIGNER = (
     "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/other/fedcba9876543210"
 )
+CLIENT_ID = "0oaclientid"
+ALB_CONFIG = {
+    "DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER,
+    "DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID": CLIENT_ID,
+}
 KID = "4f6a0e2c-9d1b-4c3e-8a57-1b2c3d4e5f60"
 OTHER_KID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 
@@ -53,7 +58,7 @@ def make_token(private_key, claims=None, header=None, drop_header=(), drop_claim
         "kid": KID,
         "alg": "ES256",
         "iss": "https://idp.example.com",
-        "client": "0oaclientid",
+        "client": CLIENT_ID,
         "signer": SIGNER,
         "exp": int(time.time()) + 120,
     }
@@ -66,8 +71,6 @@ def make_token(private_key, claims=None, header=None, drop_header=(), drop_claim
         "email": "jane@example.com",
         "name": "Jane Doe",
         "groups": ["engineering"],
-        "exp": int(time.time()) + 120,
-        "iss": "https://idp.example.com",
     }
     full_claims.update(claims or {})
     for key in drop_claims:
@@ -98,14 +101,12 @@ class TestALBOIDCAuthBackendInit:
     def test_region_defaults_to_the_signer_region(self):
         """The public key endpoint is regional; the ARN already names the region."""
         signer = SIGNER.replace("us-east-1", "eu-west-1")
-        backend = ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": signer})
+        backend = ALBOIDCAuthBackend({**ALB_CONFIG, "DAGSTER_AUTH_ALB_EXPECTED_SIGNER": signer})
         assert backend.region == "eu-west-1"
 
     def test_region_can_be_overridden(self):
         """An explicit region wins over the one in the ARN."""
-        backend = ALBOIDCAuthBackend(
-            {"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER, "DAGSTER_AUTH_ALB_REGION": "us-west-2"}
-        )
+        backend = ALBOIDCAuthBackend({**ALB_CONFIG, "DAGSTER_AUTH_ALB_REGION": "us-west-2"})
         assert backend.region == "us-west-2"
 
     def test_rejects_malformed_region(self):
@@ -113,14 +114,18 @@ class TestALBOIDCAuthBackendInit:
         with pytest.raises(ValueError, match="DAGSTER_AUTH_ALB_REGION"):
             ALBOIDCAuthBackend(
                 {
-                    "DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER,
+                    **ALB_CONFIG,
                     "DAGSTER_AUTH_ALB_REGION": "evil.example.com/x",
                 }
             )
 
+    def test_requires_client_id(self):
+        with pytest.raises(ValueError, match="DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID"):
+            ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+
     def test_default_role_map(self):
         """Without a role map the dagster-* group names apply."""
-        backend = ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+        backend = ALBOIDCAuthBackend(ALB_CONFIG.copy())
         assert backend.role_map == {
             "dagster-admins": Role.ADMIN,
             "dagster-editors": Role.EDITOR,
@@ -132,7 +137,7 @@ class TestALBOIDCAuthBackendInit:
         """Group names are matched in lowercase; role names in any case."""
         backend = ALBOIDCAuthBackend(
             {
-                "DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER,
+                **ALB_CONFIG,
                 "DAGSTER_AUTH_ALB_ROLE_MAP": '{"Platform Admins": "admin", "science": "LAUNCHER"}',
             }
         )
@@ -151,19 +156,17 @@ class TestALBOIDCAuthBackendInit:
     def test_rejects_invalid_role_map(self, raw):
         """A role map that cannot be read must not fall back to another one silently."""
         with pytest.raises(ValueError, match="DAGSTER_AUTH_ALB_ROLE_MAP"):
-            ALBOIDCAuthBackend(
-                {"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER, "DAGSTER_AUTH_ALB_ROLE_MAP": raw}
-            )
+            ALBOIDCAuthBackend({**ALB_CONFIG, "DAGSTER_AUTH_ALB_ROLE_MAP": raw})
 
     def test_missing_pyjwt_stops_the_boot(self):
         """Without the optional dependency the server must not start and answer 401 forever."""
         with patch.dict("sys.modules", {"jwt": None}):
             with pytest.raises(ValueError, match="dagster-authkit\\[alb\\]"):
-                ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+                ALBOIDCAuthBackend(ALB_CONFIG.copy())
 
     def test_get_name(self):
         """Backend reports its registry name."""
-        backend = ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+        backend = ALBOIDCAuthBackend(ALB_CONFIG.copy())
         assert backend.get_name() == "alb_oidc"
 
 
@@ -187,7 +190,7 @@ class TestALBOIDCGetUserFromHeaders:
         """Backend whose key download returns the load balancer's public key."""
         backend = ALBOIDCAuthBackend(
             {
-                "DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER,
+                **ALB_CONFIG,
                 "DAGSTER_AUTH_ALB_GROUPS_CLAIM": "groups",
                 "DAGSTER_AUTH_ALB_ROLE_MAP": json.dumps(
                     {
@@ -340,14 +343,37 @@ class TestALBOIDCGetUserFromHeaders:
         )
         assert backend.get_user_from_headers({"x-amzn-oidc-data": f"{header}.{claims}."}) is None
 
+    def test_header_expiration_as_string(self, backend, private_key):
+        token = make_token(private_key, header={"exp": str(int(time.time()) + 120)})
+        assert backend.get_user_from_headers({"x-amzn-oidc-data": token}).role == Role.LAUNCHER
+
+    @pytest.mark.parametrize("value", [None, "soon", [], True, 1.5, " 123", "9" * 5000])
+    def test_invalid_header_expiration(self, backend, private_key, value):
+        token = make_token(private_key, header={"exp": value})
+        assert backend.get_user_from_headers({"x-amzn-oidc-data": token}) is None
+
+    def test_expired_header_with_future_payload_expiration(self, backend, private_key):
+        now = int(time.time())
+        token = make_token(private_key, {"exp": now + 3600}, header={"exp": now - 3600})
+        assert backend.get_user_from_headers({"x-amzn-oidc-data": token}) is None
+
+    @pytest.mark.parametrize("client", ["another-application", None, ""])
+    def test_wrong_client_on_same_load_balancer(self, backend, private_key, client):
+        token = make_token(private_key, header={"client": client})
+        assert backend.get_user_from_headers({"x-amzn-oidc-data": token}) is None
+
+    def test_missing_client(self, backend, private_key):
+        token = make_token(private_key, drop_header=("client",))
+        assert backend.get_user_from_headers({"x-amzn-oidc-data": token}) is None
+
     def test_expired_token(self, backend, private_key):
         """A token past its expiry is refused."""
         token = make_token(private_key, {"exp": int(time.time()) - 3600})
         assert backend.get_user_from_headers({"x-amzn-oidc-data": token}) is None
 
     def test_token_without_expiry(self, backend, private_key):
-        """A token that never expires is refused."""
-        token = make_token(private_key, drop_claims=("exp",))
+        """An IdP payload expiry cannot replace the ALB header expiry."""
+        token = make_token(private_key, {"exp": int(time.time()) + 120}, drop_header=("exp",))
         assert backend.get_user_from_headers({"x-amzn-oidc-data": token}) is None
 
     def test_token_without_identity(self, backend, private_key):
@@ -430,7 +456,7 @@ class TestALBOIDCGetUserFromHeaders:
 
     def test_download_key_reads_the_regional_endpoint(self, private_key):
         """The key comes from the load balancer's regional endpoint, with a bounded read."""
-        backend = ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+        backend = ALBOIDCAuthBackend(ALB_CONFIG.copy())
         response = MagicMock()
         response.read.return_value = _pem(private_key)
         response.__enter__.return_value = response
@@ -448,7 +474,7 @@ class TestALBOIDCGetUserFromHeaders:
 
     def test_download_key_rejects_an_oversized_response(self):
         """A response far larger than a public key is not a public key."""
-        backend = ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+        backend = ALBOIDCAuthBackend(ALB_CONFIG.copy())
         response = MagicMock()
         response.read.return_value = b"x" * (backend.KEY_MAX_BYTES + 1)
         response.__enter__.return_value = response
@@ -463,7 +489,7 @@ class TestALBOIDCUnsupportedOperations:
 
     @pytest.fixture
     def backend(self):
-        return ALBOIDCAuthBackend({"DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER})
+        return ALBOIDCAuthBackend(ALB_CONFIG.copy())
 
     @pytest.mark.parametrize(
         "call",
@@ -492,7 +518,7 @@ class TestALBOIDCThroughMiddleware:
     def backend(self, private_key):
         backend = ALBOIDCAuthBackend(
             {
-                "DAGSTER_AUTH_ALB_EXPECTED_SIGNER": SIGNER,
+                **ALB_CONFIG,
                 "DAGSTER_AUTH_ALB_GROUPS_CLAIM": "groups",
                 "DAGSTER_AUTH_ALB_ROLE_MAP": '{"engineering": "LAUNCHER"}',
             }

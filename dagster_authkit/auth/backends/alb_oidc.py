@@ -16,7 +16,7 @@ What is checked, in this order:
 2. The key id (``kid``) has the load balancer's UUID form, before it is put in a URL.
 3. The ES256 signature, against the key from
    https://public-keys.auth.elb.<region>.amazonaws.com/<kid>
-4. The expiry (``exp``), which must be present.
+4. The signed header's ``client`` and ``exp``. The payload may have its own expiry.
 
 Group -> Role Mapping:
 Configure via DAGSTER_AUTH_ALB_ROLE_MAP (JSON, group names matched case-insensitively):
@@ -107,6 +107,12 @@ class ALBOIDCAuthBackend(AuthBackend):
                 "the ARN of the Application Load Balancer that authenticates users "
                 "(arn:aws:elasticloadbalancing:<region>:<account>:loadbalancer/app/<name>/<id>). "
                 "Without it a token issued by any other load balancer in the region would be accepted."
+            )
+
+        self.expected_client_id = (config.get("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID") or "").strip()
+        if not self.expected_client_id:
+            raise ValueError(
+                "DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID must identify the OIDC client for this app."
             )
 
         self.region = (config.get("DAGSTER_AUTH_ALB_REGION") or signer_match["region"]).strip()
@@ -254,19 +260,31 @@ class ALBOIDCAuthBackend(AuthBackend):
             return None
 
         try:
-            return pyjwt.decode(
+            claims = pyjwt.decode(
                 token,
                 public_key,
                 algorithms=["ES256"],
                 leeway=self.CLOCK_SKEW_LEEWAY_SECONDS,
-                # The load balancer sets no audience. Its `iss` is the identity
-                # provider, the same for every ALB, so it is no substitute for
-                # the signer check above.
-                options={"verify_aud": False, "verify_iss": False, "require": ["exp"]},
+                # ALB puts client and expiry in the signed header. PyJWT also
+                # checks an IdP payload expiry if the user info includes one.
+                options={"verify_aud": False, "verify_iss": False},
             )
+            if header.get("client") != self.expected_client_id:
+                logger.warning("ALB OIDC auth: unexpected client ID")
+                return None
+
+            expires = header.get("exp")
+            if isinstance(expires, str) and re.fullmatch(r"[0-9]{1,12}", expires):
+                expires = int(expires)
+            if type(expires) is not int or expires <= 0 or expires >= 10**12:
+                logger.warning("ALB OIDC auth: missing or invalid header expiry")
+                return None
+            if expires <= time.time() - self.CLOCK_SKEW_LEEWAY_SECONDS:
+                raise pyjwt.ExpiredSignatureError("Expired ALB header")
+            return claims
         except pyjwt.ExpiredSignatureError:
             logger.warning("ALB OIDC auth: token has expired")
-        except pyjwt.PyJWTError as e:
+        except (pyjwt.PyJWTError, TypeError, ValueError, OverflowError) as e:
             logger.warning("ALB OIDC auth: token did not verify: %s", e)
         return None
 

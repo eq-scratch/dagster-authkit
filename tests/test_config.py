@@ -362,10 +362,23 @@ class TestAuthConfigALBOIDC:
         """The signed token replaces the proxy address check."""
         monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
         monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", self.SIGNER)
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", "app-id")
         monkeypatch.delenv("DAGSTER_AUTH_PROXY_TRUSTED_IPS", raising=False)
         cfg = AuthConfig()
         assert cfg.AUTH_BACKEND == "alb_oidc"
         assert cfg.DAGSTER_AUTH_ALB_EXPECTED_SIGNER == self.SIGNER
+        assert cfg.DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID == "app-id"
+
+    @pytest.mark.parametrize("value", [None, "  "])
+    def test_alb_oidc_requires_expected_client_id(self, monkeypatch, value):
+        monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", self.SIGNER)
+        if value is None:
+            monkeypatch.delenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", raising=False)
+        else:
+            monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", value)
+        with pytest.raises(ValueError, match="DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID"):
+            AuthConfig()
 
     def test_alb_oidc_requires_expected_signer(self, monkeypatch):
         """Without the signer the boot must fail, not accept any load balancer."""
@@ -403,6 +416,7 @@ class TestAuthConfigALBOIDC:
         """In alb_oidc mode the service token works, so the 'ignored' warning must not appear."""
         monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
         monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", self.SIGNER)
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", "app-id")
         monkeypatch.setenv("DAGSTER_AUTH_SERVICE_TOKEN", "t" * 32)
         with caplog.at_level("WARNING"):
             AuthConfig()

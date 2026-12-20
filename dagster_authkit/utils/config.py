@@ -91,6 +91,7 @@ class AuthConfig:
 
         **AWS ALB OIDC (when backend=alb_oidc):**
             ``DAGSTER_AUTH_ALB_EXPECTED_SIGNER``   Required. ARN of the load balancer.
+            ``DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID``   Required. OIDC client for this application.
             ``DAGSTER_AUTH_ALB_REGION``            Default: the region in the signer ARN
             ``DAGSTER_AUTH_ALB_GROUPS_CLAIM``      Default: ``custom:groups``
             ``DAGSTER_AUTH_ALB_ROLE_MAP``          JSON object, group name -> role
@@ -249,6 +250,9 @@ class AuthConfig:
         self.DAGSTER_AUTH_ALB_EXPECTED_SIGNER = (
             os.getenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER") or ""
         ).strip()
+        self.DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID = (
+            os.getenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID") or ""
+        ).strip()
         self.DAGSTER_AUTH_ALB_REGION = os.getenv("DAGSTER_AUTH_ALB_REGION") or None
         self.DAGSTER_AUTH_ALB_GROUPS_CLAIM = (
             os.getenv("DAGSTER_AUTH_ALB_GROUPS_CLAIM") or "custom:groups"
@@ -351,6 +355,12 @@ class AuthConfig:
                 "to be set to the ARN of the load balancer that authenticates users. "
                 "The regional key endpoint serves the keys of every load balancer, so "
                 "without the ARN a token issued by someone else's load balancer would verify."
+            )
+
+        if self.AUTH_BACKEND == "alb_oidc" and not self.DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID:
+            raise ValueError(
+                "DAGSTER_AUTH_BACKEND=alb_oidc requires DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID "
+                "to distinguish this app from others on the same load balancer."
             )
 
         if not self.AUDIT_LOG_ENABLED:
