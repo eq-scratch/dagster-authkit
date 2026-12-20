@@ -18,17 +18,13 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from starlette.datastructures import Headers
 
 from dagster_authkit.auth.backends.base import AccessDeniedError, AuthUser, Role
 from dagster_authkit.auth.security import SecurityHardening
 from dagster_authkit.core.graphql_analyzer import _SENTINEL_UNPARSEABLE, GraphQLMutationAnalyzer
 from dagster_authkit.core.middleware import DagsterAuthMiddleware
 from dagster_authkit.utils.config import config
-
-
-def _get_header_dict(headers):
-    return {k.decode("latin-1"): v.decode("latin-1") for k, v in (headers or [])}
-
 
 # ---------------------------------------------------------------------------
 # WebSocket Authentication
@@ -1336,14 +1332,14 @@ class TestHelpers:
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [(b"content-type", b"text/html")],
+                "headers": [(b"content-type", b"text/html"), (b"x-frame-options", b"SAMEORIGIN")],
             }
         )
 
-        headers = _get_header_dict(captured[0].get("headers", []))
+        headers = Headers(raw=captured[0]["headers"])
         expected = SecurityHardening.get_security_headers()
         for key, value in expected.items():
-            assert headers[key] == value
+            assert headers.getlist(key) == [value]
 
     def test_generate_dagster_error_response(self):
         mw = DagsterAuthMiddleware(MagicMock())

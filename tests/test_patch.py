@@ -18,7 +18,7 @@ import types
 from unittest.mock import MagicMock, patch
 
 import pytest
-from starlette.datastructures import State
+from starlette.datastructures import Headers, State
 from starlette.requests import Request
 from starlette.responses import HTMLResponse
 
@@ -603,10 +603,6 @@ class TestGraphQLBatchFailClosed:
 class TestSecurityHeaders:
     """Verifies security headers are injected on all response paths."""
 
-    @staticmethod
-    def _get_header_dict(headers):
-        return {k.decode("latin-1"): v.decode("latin-1") for k, v in (headers or [])}
-
     @pytest.mark.asyncio
     async def test_options_response_has_security_headers(self):
         """OPTIONS requests must receive security headers."""
@@ -658,7 +654,7 @@ class TestSecurityHeaders:
         assert len(sent_messages) >= 1
         start_msg = sent_messages[0]
         assert start_msg["type"] == "http.response.start"
-        headers = self._get_header_dict(start_msg.get("headers", []))
+        headers = Headers(raw=start_msg["headers"])
         assert headers.get("X-Content-Type-Options") == "nosniff"
         assert headers.get("X-Frame-Options") == "DENY"
 
@@ -681,7 +677,7 @@ class TestSecurityHeaders:
             }
         )
 
-        headers = self._get_header_dict(captured[0].get("headers", []))
+        headers = Headers(raw=captured[0]["headers"])
         assert headers.get("X-Content-Type-Options") == "nosniff"
         assert headers.get("X-Frame-Options") == "DENY"
         assert "Content-Security-Policy" in headers

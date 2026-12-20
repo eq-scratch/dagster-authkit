@@ -16,7 +16,7 @@ import json
 import logging
 from typing import Optional
 
-from starlette.datastructures import State
+from starlette.datastructures import MutableHeaders, State
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -597,20 +597,9 @@ class DagsterAuthMiddleware:
 
         async def _send(message):
             if message["type"] == "http.response.start":
-                # Keep repeated response fields, including one Set-Cookie per
-                # ALB session shard. Replace only the headers we manage.
-                security = SecurityHardening.get_security_headers()
-                managed = {key.lower().encode("latin-1") for key in security}
-                headers = [
-                    (key, value)
-                    for key, value in message.get("headers", [])
-                    if key.lower() not in managed
-                ]
-                headers.extend(
-                    (key.encode("latin-1"), value.encode("latin-1"))
-                    for key, value in security.items()
-                )
-                message["headers"] = headers
+                # Preserve each Set-Cookie header when expiring a split ALB session.
+                message.setdefault("headers", [])
+                MutableHeaders(scope=message).update(SecurityHardening.get_security_headers())
             await send(message)
 
         return _send

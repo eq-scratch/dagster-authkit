@@ -385,74 +385,10 @@ class ALBOIDCAuthBackend(AuthBackend):
             The strongest role among the user's mapped groups, None if no group is mapped
         """
         roles = [self.role_map[group] for group in groups if group in self.role_map]
-        return max(roles) if roles else None
-
-    # ========================================
-    # Password Auth NOT Supported
-    # ========================================
+        return max(roles, default=None)
 
     def authenticate(self, username: str, password: str) -> Optional[AuthUser]:
-        """
-        NOT USED. Authentication happens at the load balancer, not here.
-
-        Raises:
-            NotImplementedError: Always (passwords handled by the identity provider)
-        """
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support password authentication.\n"
-            "Authentication is handled by the AWS load balancer and its identity provider.\n"
-            "If you're seeing this error, check your AUTH_BACKEND setting."
-        )
+        raise NotImplementedError("The load balancer handles authentication")
 
     def get_user(self, username: str) -> Optional[AuthUser]:
-        """
-        NOT USED. User data comes from the load balancer's token, not database lookups.
-
-        Raises:
-            NotImplementedError: Always (user data from the token)
-        """
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support get_user().\n"
-            "User data is extracted from the load balancer's token by middleware.\n"
-            "If you're seeing this error, check your middleware implementation."
-        )
-
-    # ========================================
-    # User Management NOT Supported
-    # (Users managed in the identity provider)
-    # ========================================
-
-    def add_user(self, *args, **kwargs) -> bool:
-        """Not supported - users managed in the identity provider."""
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support user management.\n"
-            "Users are managed in your identity provider."
-        )
-
-    def delete_user(self, *args, **kwargs) -> bool:
-        """Not supported - users managed in the identity provider."""
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support user management.\n"
-            "Users are managed in your identity provider."
-        )
-
-    def change_password(self, *args, **kwargs) -> bool:
-        """Not supported - passwords managed in the identity provider."""
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support password changes.\n"
-            "Passwords are managed in your identity provider."
-        )
-
-    def list_users(self) -> List[AuthUser]:
-        """Not supported - query the identity provider directly."""
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support user listing.\n"
-            "Query your identity provider directly."
-        )
-
-    def change_role(self, *args, **kwargs) -> bool:
-        """Not supported - roles managed via identity provider groups."""
-        raise NotImplementedError(
-            "ALBOIDCAuthBackend does not support role changes.\n"
-            "Roles are determined by group membership in your identity provider."
-        )
+        raise NotImplementedError("User details come from the signed ALB token")
