@@ -27,7 +27,8 @@ from dagster_authkit.api.health import (
     track_rbac_decision,
     track_request_duration,
 )
-from dagster_authkit.auth.backends.base import AuthUser, Role, RolePermissions
+from dagster_authkit.auth.backends.alb_oidc import ALB_OIDC_DATA_HEADER
+from dagster_authkit.auth.backends.base import AccessDeniedError, AuthUser, Role, RolePermissions
 from dagster_authkit.auth.security import SecurityHardening
 from dagster_authkit.auth.session import sessions
 from dagster_authkit.core.graphql_analyzer import _SENTINEL_UNPARSEABLE, GraphQLMutationAnalyzer
@@ -80,11 +81,15 @@ class DagsterAuthMiddleware:
         """
         self.app = app
 
-        self.is_proxy_mode = config.AUTH_BACKEND == "proxy"
+        # Proxy mode: the user comes from request headers, set by something in
+        # front of us. "proxy" trusts plain headers, so it must know the proxy's
+        # address. "alb_oidc" verifies a token the load balancer signed, so the
+        # sender's address proves nothing more and is not checked.
+        self.is_proxy_mode = config.AUTH_BACKEND in ("proxy", "alb_oidc")
 
         if self.is_proxy_mode:
-            self.proxy_backend = get_backend("proxy", config.__dict__)
-            logger.info("Middleware: PROXY MODE enabled (Authelia forward auth)")
+            self.proxy_backend = get_backend(config.AUTH_BACKEND, config.__dict__)
+            logger.info(f"Middleware: PROXY MODE enabled (backend={config.AUTH_BACKEND})")
         else:
             self.proxy_backend = None
             logger.info(f"Middleware: SESSION MODE (backend={config.AUTH_BACKEND})")
@@ -95,6 +100,11 @@ class DagsterAuthMiddleware:
         # Defaults to EDITOR since REST writes are typically administrative.
         # GraphQL mutations use their own per-mutation RBAC via RolePermissions.
         self._rest_write_role = Role[getattr(config, "DAGSTER_AUTH_REST_WRITE_ROLE", "EDITOR")]
+
+    @property
+    def _is_alb_mode(self) -> bool:
+        """True when the proxy backend verifies an AWS load balancer token."""
+        return config.AUTH_BACKEND == "alb_oidc"
 
     # ================================================================
     # ASGI entry point
@@ -174,7 +184,7 @@ class DagsterAuthMiddleware:
         if self.is_proxy_mode and path in ["/auth/login", "/auth/process"]:
             response = Response(
                 content="This endpoint is disabled in proxy auth mode. "
-                "Authentication is handled by Authelia.",
+                "Authentication is handled by the upstream proxy.",
                 status_code=404,
             )
             await response(scope, receive, send)
@@ -186,7 +196,7 @@ class DagsterAuthMiddleware:
 
         # --- Authentication ---
         if self.is_proxy_mode:
-            if not self._is_request_from_trusted_proxy(request):
+            if not self._is_alb_mode and not self._is_request_from_trusted_proxy(request):
                 response = Response(
                     content="Unauthorized: Request did not come from a trusted proxy",
                     status_code=403,
@@ -194,7 +204,20 @@ class DagsterAuthMiddleware:
                 await response(scope, receive, send)
                 return
 
-            user = self._get_user_from_proxy(request)
+            if self._is_alb_mode and ALB_OIDC_DATA_HEADER not in request.headers:
+                # Not through the load balancer (an in-cluster client): the
+                # service token is the only way in. A request that does carry
+                # the load balancer's token is judged by that token alone.
+                user = self._get_service_token_user(request)
+            else:
+                try:
+                    user = self._get_user_from_proxy(request)
+                except AccessDeniedError as denied:
+                    ip = request.client.host if request.client else None
+                    log_login_attempt(denied.username, False, ip, "NO_MAPPED_GROUP")
+                    response = Response(content=f"Forbidden: {denied.reason}", status_code=403)
+                    await response(scope, receive, send)
+                    return
             if not user:
                 response = Response(
                     content="Unauthorized: Missing authentication headers from proxy",
@@ -416,7 +439,11 @@ class DagsterAuthMiddleware:
         if not self.proxy_backend:
             return None
         headers = self._proxy_auth_headers(scope.get("headers", []))
-        return self.proxy_backend.get_user_from_headers(headers)
+        try:
+            return self.proxy_backend.get_user_from_headers(headers)
+        except AccessDeniedError as denied:
+            logger.warning(f"Proxy auth: WebSocket refused for {denied.username}: {denied.reason}")
+            return None
 
     def _get_authenticated_user_from_scope(self, scope: Scope) -> Optional[AuthUser]:
         headers = self._scope_headers_to_dict(scope)

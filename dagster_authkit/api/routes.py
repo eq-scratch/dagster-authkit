@@ -232,12 +232,30 @@ async def logout(request: Request) -> Response:
 
     Behavior:
     - Proxy mode: Redirects to Authelia logout URL
+    - ALB OIDC mode: Expires the load balancer's session cookies, then redirects
+      to DAGSTER_AUTH_ALB_LOGOUT_URL if one is set
     - Session mode: Revokes local session cookie
     """
     if config.AUTH_BACKEND == "proxy":
         logout_url = config.DAGSTER_AUTH_PROXY_LOGOUT_URL
         logger.info(f"Proxy mode: Redirecting logout to {logout_url}")
         return RedirectResponse(url=logout_url, status_code=302)
+
+    if config.AUTH_BACKEND == "alb_oidc":
+        logout_url = config.DAGSTER_AUTH_ALB_LOGOUT_URL
+        response: Response
+        if logout_url:
+            response = RedirectResponse(url=logout_url, status_code=302)
+        else:
+            # Sending the browser back to Dagster would sign it straight in again
+            # while the identity provider's own session is alive.
+            response = Response(content="Signed out.", media_type="text/plain")
+        # The load balancer keeps its session in cookies it splits into
+        # numbered shards (<name>-0, <name>-1, ...).
+        for name in request.cookies:
+            if name.startswith(f"{config.DAGSTER_AUTH_ALB_SESSION_COOKIE}-"):
+                response.delete_cookie(key=name, path="/", secure=True, httponly=True)
+        return response
 
     session_token = request.cookies.get(config.SESSION_COOKIE_NAME)
     username = "unknown"

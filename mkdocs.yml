@@ -36,6 +36,7 @@ nav:
           - SQL Backend: api/auth/backends/sql.md
           - LDAP Backend: api/auth/backends/ldap.md
           - Proxy Backend: api/auth/backends/proxy.md
+          - AWS ALB OIDC Backend: api/auth/backends/alb_oidc.md
           - Session: api/auth/session.md
           - Security: api/auth/security.md
           - Rate Limiter: api/auth/rate_limiter.md
