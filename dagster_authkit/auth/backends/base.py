@@ -317,6 +317,25 @@ class AuthUser:
         )
 
 
+class AccessDeniedError(Exception):
+    """
+    Raised by a header-based backend for a caller who is authenticated but has no role.
+
+    Returning None from ``get_user_from_headers`` means "not authenticated" (401).
+    This error means "we know who you are, and you may not come in" (403).
+    """
+
+    def __init__(self, username: str, reason: str):
+        """
+        Args:
+            username: The authenticated identity, for the audit trail.
+            reason: Why access is refused. Shown to the caller.
+        """
+        super().__init__(reason)
+        self.username = username
+        self.reason = reason
+
+
 # ========================================
 # ABSTRACT BACKEND
 # ========================================

@@ -351,3 +351,73 @@ class TestShowSecretsConfig:
         with pytest.raises(ValueError) as exc:
             AuthConfig()
         assert "super-secret" in str(exc.value)
+
+
+class TestAuthConfigALBOIDC:
+    """Verifies the alb_oidc backend settings."""
+
+    SIGNER = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/internal/0123456789abcdef"
+
+    def test_alb_oidc_is_a_valid_backend_without_trusted_ips(self, monkeypatch):
+        """The signed token replaces the proxy address check."""
+        monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", self.SIGNER)
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", "app-id")
+        monkeypatch.delenv("DAGSTER_AUTH_PROXY_TRUSTED_IPS", raising=False)
+        cfg = AuthConfig()
+        assert cfg.AUTH_BACKEND == "alb_oidc"
+        assert cfg.DAGSTER_AUTH_ALB_EXPECTED_SIGNER == self.SIGNER
+        assert cfg.DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID == "app-id"
+
+    @pytest.mark.parametrize("value", [None, "  "])
+    def test_alb_oidc_requires_expected_client_id(self, monkeypatch, value):
+        monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", self.SIGNER)
+        if value is None:
+            monkeypatch.delenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", raising=False)
+        else:
+            monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", value)
+        with pytest.raises(ValueError, match="DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID"):
+            AuthConfig()
+
+    def test_alb_oidc_requires_expected_signer(self, monkeypatch):
+        """Without the signer the boot must fail, not accept any load balancer."""
+        monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
+        monkeypatch.delenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", raising=False)
+        with pytest.raises(ValueError, match="DAGSTER_AUTH_ALB_EXPECTED_SIGNER"):
+            AuthConfig()
+
+    def test_alb_defaults(self, monkeypatch):
+        """Unset ALB settings fall back to their defaults."""
+        for name in ("REGION", "GROUPS_CLAIM", "ROLE_MAP", "LOGOUT_URL", "SESSION_COOKIE"):
+            monkeypatch.delenv(f"DAGSTER_AUTH_ALB_{name}", raising=False)
+        cfg = AuthConfig()
+        assert cfg.DAGSTER_AUTH_ALB_REGION is None
+        assert cfg.DAGSTER_AUTH_ALB_GROUPS_CLAIM == "custom:groups"
+        assert cfg.DAGSTER_AUTH_ALB_ROLE_MAP is None
+        assert cfg.DAGSTER_AUTH_ALB_LOGOUT_URL is None
+        assert cfg.DAGSTER_AUTH_ALB_SESSION_COOKIE == "AWSELBAuthSessionCookie"
+
+    def test_alb_settings_from_env(self, monkeypatch):
+        """ALB settings are read from the environment."""
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_REGION", "eu-west-1")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_GROUPS_CLAIM", "groups")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_ROLE_MAP", '{"engineering": "LAUNCHER"}')
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_LOGOUT_URL", "https://idp.example.com/logout")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_SESSION_COOKIE", "DagsterAuth")
+        cfg = AuthConfig()
+        assert cfg.DAGSTER_AUTH_ALB_REGION == "eu-west-1"
+        assert cfg.DAGSTER_AUTH_ALB_GROUPS_CLAIM == "groups"
+        assert cfg.DAGSTER_AUTH_ALB_ROLE_MAP == '{"engineering": "LAUNCHER"}'
+        assert cfg.DAGSTER_AUTH_ALB_LOGOUT_URL == "https://idp.example.com/logout"
+        assert cfg.DAGSTER_AUTH_ALB_SESSION_COOKIE == "DagsterAuth"
+
+    def test_service_token_is_not_reported_as_ignored(self, monkeypatch, caplog):
+        """In alb_oidc mode the service token works, so the 'ignored' warning must not appear."""
+        monkeypatch.setenv("DAGSTER_AUTH_BACKEND", "alb_oidc")
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER", self.SIGNER)
+        monkeypatch.setenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID", "app-id")
+        monkeypatch.setenv("DAGSTER_AUTH_SERVICE_TOKEN", "t" * 32)
+        with caplog.at_level("WARNING"):
+            AuthConfig()
+        assert "is ignored" not in caplog.text

@@ -73,12 +73,18 @@ ldap = ["ldap3>=2.9.0"]
 # Future Backends (Maintained as requested)
 oauth = ["authlib>=1.9.1", "httpx>=0.24.0"]
 
+# AWS ALB OIDC (verifies the load balancer's ES256 x-amzn-oidc-data token)
+alb = ["PyJWT>=2.8.0", "cryptography>=41.0.0"]
+
 # Development & Testing
 dev = [
-    "pytest>=9.0.2", 
+    "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "pytest-cov>=6.0.0",
     "httpx>=0.24.0",
+    # The alb_oidc tests sign and verify real ES256 tokens.
+    "PyJWT>=2.8.0",
+    "cryptography>=41.0.0",
     "twine>=4.0.0",
     "build>=0.10.0",
     # Bounded to the minor series, matching the CI lint job: a ruff minor can
@@ -95,10 +101,12 @@ test = [
     "pytest-asyncio>=1.3.0",
     "pytest-cov>=6.0.0",
     "httpx>=0.24.0",
+    "PyJWT>=2.8.0",
+    "cryptography>=41.0.0",
 ]
 
 # Install everything
-all = ["dagster-authkit[sqlite,postgresql,mysql,mariadb,redis,ldap,oauth]"]
+all = ["dagster-authkit[sqlite,postgresql,mysql,mariadb,redis,ldap,oauth,alb]"]
 
 [project.urls]
 Homepage = "https://github.com/maltzsama/dagster-authkit"
@@ -115,6 +123,7 @@ sqlite = "dagster_authkit.auth.backends.sql:PeeweeAuthBackend" # Alias for compa
 ldap = "dagster_authkit.auth.backends.ldap:LDAPAuthBackend"
 proxy = "dagster_authkit.auth.backends.proxy:ProxyAuthBackend"
 oauth = "dagster_authkit.auth.backends.oauth:OAuthBackend"
+alb_oidc = "dagster_authkit.auth.backends.alb_oidc:ALBOIDCAuthBackend"
 
 [tool.setuptools.packages.find]
 where = ["."]

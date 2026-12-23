@@ -8,6 +8,7 @@ Covers:
 - Service token (valid, wrong, disabled, RBAC, cookie precedence, WebSocket)
 - REST write RBAC (allowed, denied)
 - Proxy mode (disabled endpoints, trusted proxy, untrusted proxy)
+- ALB OIDC mode (no proxy address check, 403 for users without a role, service token)
 - Helper methods (_parse_json, _normalize_graphql_items, etc.)
 - Security headers injection via _inject_headers_send
 - _passthrough with track_request_duration
@@ -17,17 +18,13 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from starlette.datastructures import Headers
 
-from dagster_authkit.auth.backends.base import AuthUser, Role
+from dagster_authkit.auth.backends.base import AccessDeniedError, AuthUser, Role
 from dagster_authkit.auth.security import SecurityHardening
 from dagster_authkit.core.graphql_analyzer import _SENTINEL_UNPARSEABLE, GraphQLMutationAnalyzer
 from dagster_authkit.core.middleware import DagsterAuthMiddleware
 from dagster_authkit.utils.config import config
-
-
-def _get_header_dict(headers):
-    return {k.decode("latin-1"): v.decode("latin-1") for k, v in (headers or [])}
-
 
 # ---------------------------------------------------------------------------
 # WebSocket Authentication
@@ -1335,14 +1332,14 @@ class TestHelpers:
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [(b"content-type", b"text/html")],
+                "headers": [(b"content-type", b"text/html"), (b"x-frame-options", b"SAMEORIGIN")],
             }
         )
 
-        headers = _get_header_dict(captured[0].get("headers", []))
+        headers = Headers(raw=captured[0]["headers"])
         expected = SecurityHardening.get_security_headers()
         for key, value in expected.items():
-            assert headers[key] == value
+            assert headers.getlist(key) == [value]
 
     def test_generate_dagster_error_response(self):
         mw = DagsterAuthMiddleware(MagicMock())
@@ -1768,3 +1765,240 @@ class TestDuplicateProxyHeaders:
 
         assert user is not None
         assert user.role == Role.ADMIN
+
+
+# ---------------------------------------------------------------------------
+# ALB OIDC Mode
+# ---------------------------------------------------------------------------
+
+
+class TestALBOIDCMode:
+    """Header authentication through the alb_oidc backend."""
+
+    TOKEN = "t" * 32
+
+    @staticmethod
+    def _scope(headers, scope_type="http", path="/graphql"):
+        scope = {
+            "type": scope_type,
+            "path": path,
+            "headers": headers,
+            "query_string": b"",
+            "server": ("localhost", 3000),
+            # Not a configured proxy address: the load balancer's nodes change.
+            "client": ("10.0.0.9", 12345),
+        }
+        if scope_type == "http":
+            scope["method"] = "POST"
+        return scope
+
+    async def _run(self, headers, backend, path="/graphql", **cfg):
+        """Run a request through the middleware and return (captured scope, sent messages)."""
+        captured = []
+        sent_messages = []
+
+        async def mock_app(scope, receive, send):
+            captured.append(scope)
+
+        async def send_fn(message):
+            sent_messages.append(message)
+
+        payload = json.dumps({"query": "{ version }"}).encode("utf-8")
+
+        async def receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        with (
+            patch.multiple(
+                config,
+                AUTH_BACKEND="alb_oidc",
+                DAGSTER_AUTH_PROXY_TRUSTED_IPS=frozenset(),
+                DAGSTER_AUTH_PROXY_TRUST_ALL=False,
+                **cfg,
+            ),
+            patch("dagster_authkit.core.middleware.get_backend", return_value=backend) as loader,
+        ):
+            middleware = DagsterAuthMiddleware(mock_app)
+            await middleware._handle_http(self._scope(headers, path=path), receive, send_fn)
+
+        assert loader.call_args.args[0] == "alb_oidc"
+        return (captured[0] if captured else None), sent_messages
+
+    @pytest.fixture
+    def backend(self):
+        mock_backend = MagicMock()
+        mock_backend.groups_header = ""
+        mock_backend.get_user_from_headers.return_value = AuthUser(
+            username="jane@example.com", role=Role.LAUNCHER, email="jane@example.com"
+        )
+        return mock_backend
+
+    @pytest.mark.asyncio
+    async def test_verified_token_authenticates_without_trusted_ips(self, backend):
+        """The signed token is the proof, so no proxy address has to be configured."""
+        scope, _ = await self._run([(b"x-amzn-oidc-data", b"signed")], backend)
+
+        assert scope is not None
+        assert scope["state"].user.username == "jane@example.com"
+        assert backend.get_user_from_headers.call_args.args[0]["x-amzn-oidc-data"] == "signed"
+
+    @pytest.mark.asyncio
+    async def test_login_endpoint_disabled(self, backend):
+        """The local login form does not exist behind the load balancer."""
+        scope, sent_messages = await self._run([], backend, path="/auth/login")
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 404
+
+    @pytest.mark.asyncio
+    async def test_invalid_token_returns_401(self, backend):
+        """A token the backend does not accept is an unauthenticated request."""
+        backend.get_user_from_headers.return_value = None
+        scope, sent_messages = await self._run([(b"x-amzn-oidc-data", b"forged")], backend)
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 401
+
+    @pytest.mark.asyncio
+    async def test_missing_token_returns_401(self, backend):
+        """A request that did not come through the load balancer carries no token."""
+        backend.get_user_from_headers.return_value = None
+        scope, sent_messages = await self._run([], backend)
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 401
+
+    @pytest.mark.asyncio
+    async def test_user_without_role_returns_403_and_audits(self, backend):
+        """A signed-in user with no mapped group is refused, and the refusal is recorded."""
+        backend.get_user_from_headers.side_effect = AccessDeniedError(
+            "jane@example.com", "Your account is not in a group that has access to Dagster."
+        )
+        with patch("dagster_authkit.core.middleware.log_login_attempt") as mock_audit:
+            scope, sent_messages = await self._run([(b"x-amzn-oidc-data", b"signed")], backend)
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 403
+        assert b"not in a group" in sent_messages[1]["body"]
+        mock_audit.assert_called_once_with("jane@example.com", False, "10.0.0.9", "NO_MAPPED_GROUP")
+
+    @pytest.mark.asyncio
+    async def test_service_token_authenticates_in_cluster_client(self, backend):
+        """A client that bypasses the load balancer can present the service token."""
+        scope, _ = await self._run(
+            [(b"dagster-cloud-api-token", self.TOKEN.encode())],
+            backend,
+            DAGSTER_AUTH_SERVICE_TOKEN=self.TOKEN,
+        )
+
+        assert scope is not None
+        assert scope["state"].user.username == "service-token"
+        assert scope["state"].user.role == Role.VIEWER
+        backend.get_user_from_headers.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_wrong_service_token_returns_401(self, backend):
+        """A wrong service token is refused."""
+        backend.get_user_from_headers.return_value = None
+        scope, sent_messages = await self._run(
+            [(b"dagster-cloud-api-token", b"w" * 32)],
+            backend,
+            DAGSTER_AUTH_SERVICE_TOKEN=self.TOKEN,
+        )
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 401
+
+    @pytest.mark.asyncio
+    async def test_service_token_does_not_rescue_a_rejected_load_balancer_token(self, backend):
+        """A request that carries a load balancer token is judged by that token alone."""
+        backend.get_user_from_headers.return_value = None
+        scope, sent_messages = await self._run(
+            [
+                (b"x-amzn-oidc-data", b"forged"),
+                (b"dagster-cloud-api-token", self.TOKEN.encode()),
+            ],
+            backend,
+            DAGSTER_AUTH_SERVICE_TOKEN=self.TOKEN,
+        )
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 401
+
+    @pytest.mark.asyncio
+    async def test_service_token_does_not_rescue_a_user_without_role(self, backend):
+        """A refused user stays refused whatever else the request carries."""
+        backend.get_user_from_headers.side_effect = AccessDeniedError("jane@example.com", "no")
+        scope, sent_messages = await self._run(
+            [
+                (b"x-amzn-oidc-data", b"signed"),
+                (b"dagster-cloud-api-token", self.TOKEN.encode()),
+            ],
+            backend,
+            DAGSTER_AUTH_SERVICE_TOKEN=self.TOKEN,
+        )
+
+        assert scope is None
+        assert sent_messages[0]["status"] == 403
+
+    @pytest.mark.asyncio
+    async def test_websocket_user_without_role_is_closed(self, backend):
+        """A WebSocket from a refused user is closed, not passed through."""
+        backend.get_user_from_headers.side_effect = AccessDeniedError("jane@example.com", "no")
+        app_called = False
+        sent_messages = []
+
+        async def mock_app(scope, receive, send):
+            nonlocal app_called
+            app_called = True
+
+        async def send_fn(message):
+            sent_messages.append(message)
+
+        with (
+            patch.object(config, "AUTH_BACKEND", "alb_oidc"),
+            patch("dagster_authkit.core.middleware.get_backend", return_value=backend),
+        ):
+            middleware = DagsterAuthMiddleware(mock_app)
+            scope = self._scope([(b"x-amzn-oidc-data", b"signed")], scope_type="websocket")
+            await middleware._handle_websocket(scope, None, send_fn)
+
+        assert not app_called
+        assert sent_messages[0]["type"] == "websocket.close"
+
+
+class TestProxyModeKeepsItsRules:
+    """The alb_oidc changes leave the header-trusting proxy backend as strict as before."""
+
+    @pytest.mark.asyncio
+    async def test_proxy_mode_still_ignores_the_service_token(self):
+        """Forward-auth proxy mode authenticates by proxy headers only."""
+        token = "t" * 32
+        sent_messages = []
+        backend = MagicMock()
+        backend.groups_header = "Remote-Groups"
+        backend.get_user_from_headers.return_value = None
+
+        async def mock_app(scope, receive, send):
+            raise AssertionError("request must not reach the app")
+
+        async def send_fn(message):
+            sent_messages.append(message)
+
+        async def receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        with (
+            patch.multiple(
+                config,
+                AUTH_BACKEND="proxy",
+                DAGSTER_AUTH_PROXY_TRUSTED_IPS=frozenset({"10.0.0.9"}),
+                DAGSTER_AUTH_SERVICE_TOKEN=token,
+            ),
+            patch("dagster_authkit.core.middleware.get_backend", return_value=backend),
+        ):
+            middleware = DagsterAuthMiddleware(mock_app)
+            scope = TestALBOIDCMode._scope([(b"dagster-cloud-api-token", token.encode())])
+            await middleware._handle_http(scope, receive, send_fn)
+
+        assert sent_messages[0]["status"] == 401

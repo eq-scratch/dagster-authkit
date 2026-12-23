@@ -131,6 +131,9 @@ pip install dagster-authkit[postgresql,redis]
 # For LDAP/Active Directory integration (**Experimental**)
 pip install dagster-authkit[ldap]
 
+# Behind an AWS Application Load Balancer that signs users in (**Experimental**)
+pip install dagster-authkit[alb]
+
 ```
 
 **Usage:**
@@ -164,6 +167,25 @@ dagster-authkit -f your_pipeline.py -h 0.0.0.0 -p 3000
 ```
 
 The login redirect is the proxy's job (in Authelia, `authelia_url`): AuthKit answers `401` to requests without the user header, so it has no login URL setting. `DAGSTER_AUTH_PROXY_LOGOUT_URL` is where the **Sign Out** link sends the browser.
+
+**AWS ALB mode** (`pip install 'dagster-authkit[alb]'`) is for a server behind an Application Load Balancer whose listener rule has an `authenticate-oidc` action (Okta, Auth0, Cognito, ...). The load balancer runs the login and forwards each request with the user's claims in a token it signs, the `x-amzn-oidc-data` header. AuthKit verifies that token and maps the user's groups to a role.
+
+```bash
+export DAGSTER_AUTH_BACKEND=alb_oidc
+export DAGSTER_AUTH_ALB_EXPECTED_SIGNER=arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/my-alb/0123456789abcdef
+export DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID=your-oidc-client-id
+export DAGSTER_AUTH_ALB_GROUPS_CLAIM=groups
+export DAGSTER_AUTH_ALB_ROLE_MAP='{"platform-admins":"ADMIN","engineering":"LAUNCHER"}'
+dagster-authkit -f your_pipeline.py -h 0.0.0.0 -p 3000
+```
+
+* **The signer is required.** AWS serves the public keys of every load balancer in a region from one endpoint, so a valid signature only proves that some load balancer issued the token. The server does not start without the ARN of yours, and refuses tokens whose `signer` is any other.
+* **The OIDC client ID is required.** Multiple apps can share a load balancer. AuthKit checks the signed `client` and `exp` [header fields](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html#user-claims-encoding). If the user info payload also includes an expiry, both must be valid.
+* **No trusted IP list.** The signed token is the proof, so `DAGSTER_AUTH_PROXY_TRUSTED_IPS` is not used. A request that reaches the server without a valid token gets `401`, also over `kubectl port-forward`.
+* **A user in no mapped group is refused** with `403`. Nobody gets a role by default.
+* **The groups claim comes from the identity provider's user info endpoint**, which is what the load balancer puts in the token. Request the scope that carries it in the listener rule (for Okta, `groups`).
+* **Clients that do not go through the load balancer** (a metrics exporter calling the Kubernetes Service) send the [service token](#-service-token-api-clients). It is accepted only on requests without an `x-amzn-oidc-data` header.
+* **Sign Out** expires the load balancer's session cookies, then redirects to `DAGSTER_AUTH_ALB_LOGOUT_URL` if you set one. Set it to your identity provider's logout page, or the next visit signs the user straight back in.
 
 ### ☸️ Helm (Kubernetes)
 
@@ -301,6 +323,7 @@ Group DNs are compared case-insensitively, ignoring whitespace around `,` and `=
 | **Redis** | Native `redis` | **Stable** | Session Storage + Distributed Rate Limiting. |
 | **LDAP** | `ldap3` library | **Experimental** | Active Directory / OpenLDAP. Community maintained. |
 | **Proxy** | Header-based | **Stable** | Authelia, OAuth2 Proxy, Traefik, Caddy. |
+| **AWS ALB OIDC** | Signed header (`PyJWT`) | **Experimental** | AWS Application Load Balancer with an `authenticate-oidc` action. |
 | **OpenID Connect**| Header-based | **Experimental** | OIDC providers (Google, GitHub, Okta, Keycloak) only through a proxy such as **Authelia**, in proxy mode. There is no native OAuth/OIDC backend: `DAGSTER_AUTH_BACKEND=oauth` is a placeholder: the server starts with a warning, and every login fails. |
 
 **Redis sessions with the SQL backend:** each Redis session stores the user's `session_version`, and every request compares it with the database (the value is cached per process for 10 s). A password, role or deactivation change bumps the version and deletes the user's Redis sessions right away (if the process making the change, the CLI included, has `DAGSTER_AUTH_REDIS_URL` set), so a session the delete missed (a Redis error, a login racing the change) is still rejected within those 10 s. The check fails closed: while the database is unreachable, a Redis session is rejected once its cached version (at most 10 s old) has expired, instead of being trusted. Logout deletes the session from Redis even during a database outage. Sessions created before this check existed carry no version: they are not checked, so only the delete ends them.
@@ -328,7 +351,7 @@ curl -H "Dagster-Cloud-Api-Token: $DAGSTER_AUTH_SERVICE_TOKEN" \
      -d '{"query": "{ version }"}' https://dagster.yourcompany.com/graphql
 ```
 
-The token goes through the same RBAC as any user, so a `VIEWER` token can run queries but every mutation is denied and audit-logged. It is a static, non-expiring credential: keep it at `VIEWER` unless the client really needs more. Session backends only (ignored in proxy mode); WebSocket subscriptions remain cookie-only.
+The token goes through the same RBAC as any user, so a `VIEWER` token can run queries but every mutation is denied and audit-logged. It is a static, non-expiring credential: keep it at `VIEWER` unless the client really needs more. Session backends and `alb_oidc` only (ignored in `proxy` mode); WebSocket subscriptions do not accept it.
 
 ---
 
@@ -336,7 +359,7 @@ The token goes through the same RBAC as any user, so a `VIEWER` token can run qu
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DAGSTER_AUTH_BACKEND` | `sql` | `sql` (alias `sqlite`), `ldap`, `proxy` or `dummy` (testing only). |
+| `DAGSTER_AUTH_BACKEND` | `sql` | `sql` (alias `sqlite`), `ldap`, `proxy`, `alb_oidc` or `dummy` (testing only). |
 | `DAGSTER_AUTH_DB` | `./dagster_auth.db` | SQLite file. Ignored when `DAGSTER_AUTH_DATABASE_URL` is set. |
 | `DAGSTER_AUTH_ADMIN_USER` | `admin` | Name of the admin created from the next variable. |
 | `DAGSTER_AUTH_ADMIN_PASSWORD` | – | SQL backend: creates that admin at server start if it does not exist. |
@@ -361,6 +384,18 @@ The token goes through the same RBAC as any user, so a `VIEWER` token can run qu
 | `DAGSTER_AUTH_PROXY_NAME_HEADER` | `Remote-Name` | Header with the full name. |
 | `DAGSTER_AUTH_PROXY_GROUP_PATTERN` | – | DN pattern such as `cn={role},ou=groups,dc=example,dc=com`. Without it, the groups `admins`, `editors`, `launchers` and `viewers` are matched by name. |
 | `DAGSTER_AUTH_PROXY_TRUST_ALL` | `false` | Accept the headers from any address. Anyone who can reach the server can then impersonate any user. |
+
+**AWS ALB OIDC backend:**
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DAGSTER_AUTH_ALB_EXPECTED_SIGNER` | – | **Required.** ARN of the load balancer that authenticates users. Tokens from any other load balancer are refused. |
+| `DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID` | – | **Required.** OIDC client ID configured on this application’s listener rule. |
+| `DAGSTER_AUTH_ALB_REGION` | region of the signer ARN | Region of the public key endpoint. |
+| `DAGSTER_AUTH_ALB_GROUPS_CLAIM` | `custom:groups` | Claim that holds the user's groups: a list, a JSON array in a string, or a comma-separated string. |
+| `DAGSTER_AUTH_ALB_ROLE_MAP` | `dagster-admins`, `dagster-editors`, `dagster-launchers`, `dagster-viewers` | JSON object of group name to role, such as `{"engineering":"LAUNCHER"}`. Group names are matched without regard to case; the strongest matching role wins. An invalid value stops the server from starting. |
+| `DAGSTER_AUTH_ALB_LOGOUT_URL` | – | Where **Sign Out** redirects after expiring the load balancer's cookies. |
+| `DAGSTER_AUTH_ALB_SESSION_COOKIE` | `AWSELBAuthSessionCookie` | Name of the load balancer's session cookie, if the listener rule changes it. |
 
 **LDAP backend** (role mapping options are under LDAP / Active Directory roles above):
 

@@ -89,7 +89,16 @@ class AuthConfig:
             ``DAGSTER_AUTH_UNKNOWN_MUTATION_ROLE`` Default: ``ADMIN`` — deny-by-default
             ``DAGSTER_AUTH_REST_WRITE_ROLE``       Default: ``EDITOR``
 
-        **Service token (non-interactive API clients, session backends only):**
+        **AWS ALB OIDC (when backend=alb_oidc):**
+            ``DAGSTER_AUTH_ALB_EXPECTED_SIGNER``   Required. ARN of the load balancer.
+            ``DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID``   Required. OIDC client for this application.
+            ``DAGSTER_AUTH_ALB_REGION``            Default: the region in the signer ARN
+            ``DAGSTER_AUTH_ALB_GROUPS_CLAIM``      Default: ``custom:groups``
+            ``DAGSTER_AUTH_ALB_ROLE_MAP``          JSON object, group name -> role
+            ``DAGSTER_AUTH_ALB_LOGOUT_URL``        Optional. Where logout redirects to.
+            ``DAGSTER_AUTH_ALB_SESSION_COOKIE``    Default: ``AWSELBAuthSessionCookie``
+
+        **Service token (non-interactive API clients; session backends and alb_oidc):**
             ``DAGSTER_AUTH_SERVICE_TOKEN``         Optional shared secret (min 32 chars).
                                                    Feature is off when unset.
             ``DAGSTER_AUTH_SERVICE_TOKEN_HEADER``  Default: ``Dagster-Cloud-Api-Token``
@@ -236,6 +245,24 @@ class AuthConfig:
             os.getenv("DAGSTER_AUTH_PROXY_TRUST_ALL", "false").lower() == "true"
         )
 
+        # ALB OIDC SETTINGS (AWS Application Load Balancer authenticate-oidc)
+        # The backend validates the values; a missing signer fails the boot in _validate.
+        self.DAGSTER_AUTH_ALB_EXPECTED_SIGNER = (
+            os.getenv("DAGSTER_AUTH_ALB_EXPECTED_SIGNER") or ""
+        ).strip()
+        self.DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID = (
+            os.getenv("DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID") or ""
+        ).strip()
+        self.DAGSTER_AUTH_ALB_REGION = os.getenv("DAGSTER_AUTH_ALB_REGION") or None
+        self.DAGSTER_AUTH_ALB_GROUPS_CLAIM = (
+            os.getenv("DAGSTER_AUTH_ALB_GROUPS_CLAIM") or "custom:groups"
+        )
+        self.DAGSTER_AUTH_ALB_ROLE_MAP = os.getenv("DAGSTER_AUTH_ALB_ROLE_MAP") or None
+        self.DAGSTER_AUTH_ALB_LOGOUT_URL = os.getenv("DAGSTER_AUTH_ALB_LOGOUT_URL") or None
+        self.DAGSTER_AUTH_ALB_SESSION_COOKIE = (
+            os.getenv("DAGSTER_AUTH_ALB_SESSION_COOKIE") or "AWSELBAuthSessionCookie"
+        )
+
         # RBAC: role required for GraphQL mutations not in any explicit list.
         # Default: ADMIN (deny-by-default). Set to "VIEWER" for open-by-default.
         raw_unknown_role = os.getenv("DAGSTER_AUTH_UNKNOWN_MUTATION_ROLE", "ADMIN").upper()
@@ -305,7 +332,7 @@ class AuthConfig:
 
     def _validate(self):
         """Validate configuration settings with support for the new SQL backend."""
-        valid_backends = ["dummy", "ldap", "oauth", "sqlite", "sql", "proxy"]
+        valid_backends = ["dummy", "ldap", "oauth", "sqlite", "sql", "proxy", "alb_oidc"]
         if self.AUTH_BACKEND not in valid_backends:
             raise ValueError(
                 f"Invalid AUTH_BACKEND: {self.AUTH_BACKEND}. "
@@ -321,6 +348,20 @@ class AuthConfig:
                     "only if you fully understand the risk (e.g. NetworkPolicy restricts "
                     "access to the proxy only)."
                 )
+
+        if self.AUTH_BACKEND == "alb_oidc" and not self.DAGSTER_AUTH_ALB_EXPECTED_SIGNER:
+            raise ValueError(
+                "DAGSTER_AUTH_BACKEND=alb_oidc requires DAGSTER_AUTH_ALB_EXPECTED_SIGNER "
+                "to be set to the ARN of the load balancer that authenticates users. "
+                "The regional key endpoint serves the keys of every load balancer, so "
+                "without the ARN a token issued by someone else's load balancer would verify."
+            )
+
+        if self.AUTH_BACKEND == "alb_oidc" and not self.DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID:
+            raise ValueError(
+                "DAGSTER_AUTH_BACKEND=alb_oidc requires DAGSTER_AUTH_ALB_EXPECTED_CLIENT_ID "
+                "to distinguish this app from others on the same load balancer."
+            )
 
         if not self.AUDIT_LOG_ENABLED:
             logger.warning(

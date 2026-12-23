@@ -263,3 +263,66 @@ class TestLogout:
         mock_sessions.revoke.assert_called_once_with("tok")
         assert mock_log.call_args[0][0] == "unknown"
         assert response.status_code == 302
+
+
+class TestLogoutALBOIDC:
+    """Logout behind an AWS load balancer ends the load balancer's session."""
+
+    @staticmethod
+    def request_with_cookies(cookies):
+        request = MagicMock()
+        request.cookies = cookies
+        request.client.host = "127.0.0.1"
+        return request
+
+    @staticmethod
+    def expired_cookies(response):
+        return {
+            value.decode("latin-1").split("=", 1)[0]
+            for name, value in response.raw_headers
+            if name == b"set-cookie" and b"Max-Age=0" in value
+        }
+
+    @pytest.mark.asyncio
+    async def test_logout_expires_the_load_balancer_cookies(self, monkeypatch):
+        from dagster_authkit.api.routes import logout
+
+        monkeypatch.setattr("dagster_authkit.api.routes.config.AUTH_BACKEND", "alb_oidc")
+        monkeypatch.setattr("dagster_authkit.api.routes.config.DAGSTER_AUTH_ALB_LOGOUT_URL", None)
+        request = self.request_with_cookies(
+            {
+                "AWSELBAuthSessionCookie-0": "a",
+                "AWSELBAuthSessionCookie-1": "b",
+                "unrelated": "c",
+            }
+        )
+        with patch("dagster_authkit.api.routes.sessions") as mock_sessions:
+            response = await logout(request)
+
+        assert self.expired_cookies(response) == {
+            "AWSELBAuthSessionCookie-0",
+            "AWSELBAuthSessionCookie-1",
+        }
+        assert response.status_code == 200
+        mock_sessions.revoke.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_logout_redirects_to_the_identity_provider(self, monkeypatch):
+        from dagster_authkit.api.routes import logout
+
+        monkeypatch.setattr("dagster_authkit.api.routes.config.AUTH_BACKEND", "alb_oidc")
+        monkeypatch.setattr(
+            "dagster_authkit.api.routes.config.DAGSTER_AUTH_ALB_LOGOUT_URL",
+            "https://idp.example.com/logout",
+        )
+        monkeypatch.setattr(
+            "dagster_authkit.api.routes.config.DAGSTER_AUTH_ALB_SESSION_COOKIE", "DagsterAuth"
+        )
+        request = self.request_with_cookies(
+            {"DagsterAuth-0": "a", "AWSELBAuthSessionCookie-0": "b"}
+        )
+        response = await logout(request)
+
+        assert response.status_code == 302
+        assert response.headers["location"] == "https://idp.example.com/logout"
+        assert self.expired_cookies(response) == {"DagsterAuth-0"}
